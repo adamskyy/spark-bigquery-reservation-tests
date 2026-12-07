@@ -2,25 +2,55 @@ name: Infrastructure
 
 on:
   workflow_dispatch:
+    inputs:
+      action:
+        description: Terraform operation
+        required: true
+        default: plan
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
 
 permissions:
   contents: read
   id-token: write
+
+concurrency:
+  group: spark-bq-workload-01
+  cancel-in-progress: false
 
 env:
   GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
   GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
   GCP_TERRAFORM_SA: ${{ vars.GCP_TERRAFORM_SA }}
   TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+  TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID }}
+  TF_VAR_deployer_service_account_email: ${{ vars.GCP_TERRAFORM_SA }}
+  TF_ACTION: ${{ inputs.action }}
+  TF_IN_AUTOMATION: "true"
 
 jobs:
-  check-gcp-access:
+  terraform:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: terraform
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Check configuration
+        run: |
+          set -euo pipefail
+          : "${GCP_PROJECT_ID:?Set the GCP_PROJECT_ID repository variable.}"
+          : "${GCP_WIF_PROVIDER:?Set the GCP_WIF_PROVIDER repository variable.}"
+          : "${GCP_TERRAFORM_SA:?Set the GCP_TERRAFORM_SA repository variable.}"
+          : "${TF_STATE_BUCKET:?Set the TF_STATE_BUCKET repository variable.}"
 
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
@@ -33,35 +63,69 @@ jobs:
         uses: google-github-actions/setup-gcloud@v3
         with:
           project_id: ${{ env.GCP_PROJECT_ID }}
+          install_components: bq
 
-      - name: Write test object
-        id: upload
-        shell: bash
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+
+      - name: Check local files
         run: |
           set -euo pipefail
+          terraform fmt -check -recursive
+          bash -n scripts/configure_dataset_dr.sh
+          bash -n scripts/cleanup_dataset_dr.sh
 
-          printf 'WIF check %s/%s\n' \
-            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > expected.txt
-
-          gcloud storage cp expected.txt \
-            "gs://${TF_STATE_BUCKET}/bootstrap-checks/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.txt"
-
-      - name: Read and verify test object
-        shell: bash
+      - name: Initialize Terraform
         run: |
           set -euo pipefail
+          terraform init -input=false -lockfile=readonly \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="prefix=terraform/state"
 
-          gcloud storage cat \
-            "gs://${TF_STATE_BUCKET}/bootstrap-checks/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.txt" \
-            > actual.txt
+      - name: Validate Terraform
+        run: terraform validate -no-color
 
-          cmp expected.txt actual.txt
+      - name: Check Terraform inputs without Google Cloud access
+        run: terraform test -no-color
 
-      - name: Remove test object
-        if: ${{ always() && steps.upload.outcome == 'success' }}
-        shell: bash
+      - name: Prepare plan
         run: |
           set -euo pipefail
+          case "$TF_ACTION" in
+            plan|apply)
+              terraform plan -input=false -lock-timeout=5m -no-color -out=tfplan
+              ;;
+            destroy)
+              terraform plan -destroy -input=false -lock-timeout=5m -no-color -out=tfplan
+              ;;
+            *)
+              echo "Unknown Terraform operation." >&2
+              exit 1
+              ;;
+          esac
 
-          gcloud storage rm \
-            "gs://${TF_STATE_BUCKET}/bootstrap-checks/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.txt"
+      - name: Remove DR attachment and replica
+        if: inputs.action == 'destroy'
+        env:
+          PROJECT_ID: ${{ env.GCP_PROJECT_ID }}
+        run: bash scripts/cleanup_dataset_dr.sh
+
+      - name: Apply prepared plan
+        if: inputs.action == 'apply' || inputs.action == 'destroy'
+        run: terraform apply -input=false -lock-timeout=5m -no-color tfplan
+
+      - name: Verify DR configuration
+        if: inputs.action == 'apply'
+        run: |
+          set -euo pipefail
+          config="$(terraform output -json dr_configuration)"
+          export PROJECT_ID="$(jq -er '.project_id' <<<"$config")"
+          export DATASET_ID="$(jq -er '.dataset_id' <<<"$config")"
+          export PRIMARY_LOCATION="$(jq -er '.primary_location' <<<"$config")"
+          export SECONDARY_LOCATION="$(jq -er '.secondary_location' <<<"$config")"
+          export RESERVATION="$(jq -er '.reservation' <<<"$config")"
+          bash scripts/configure_dataset_dr.sh --verify-only
+          terraform output
