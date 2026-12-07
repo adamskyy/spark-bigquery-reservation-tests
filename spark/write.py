@@ -36,6 +36,13 @@ def main():
         options["temporaryGcsBucket"] = args.bucket
         options["intermediateFormat"] = write["intermediate_format"]
 
+    for key, option in (
+        ("query_job_reservation", "queryJobReservation"),
+        ("load_job_reservation", "loadJobReservation"),
+    ):
+        if key in write:
+            options[option] = write[key]
+
     spark = SparkSession.builder.appName(args.batch).getOrCreate()
     spark.conf.set("spark.sql.sources.partitionOverwriteMode", partition_mode)
     version = spark._jvm.com.google.cloud.spark.bigquery.SparkBigQueryConnectorVersionProvider(
@@ -48,6 +55,10 @@ def main():
         "partitionOverwriteMode": partition_mode,
         "options": options,
     }), flush=True)
+
+    expected_version = write.get("expected_connector_version")
+    if expected_version and version.split()[0] != f"spark-bigquery-connector/{expected_version}":
+        raise RuntimeError(f"Expected connector {expected_version}, loaded {version}")
 
     rows = [(10, "new", date(2026, 1, 1))]
     frame = spark.createDataFrame(rows, "id long, payload string, event_date date")

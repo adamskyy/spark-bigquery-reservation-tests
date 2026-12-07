@@ -36,6 +36,79 @@ def reservation_rejection(job):
     )
 
 
+def reservation_matches(actual, requested):
+    if actual == requested:
+        return True
+    match = re.fullmatch(r"projects/([^/]+)/locations/([^/]+)/reservations/([^/]+)", requested)
+    if not match:
+        return False
+    project, location, name = match.groups()
+    return actual in (f"{project}:{location}.{name}", f"{project}:region-{location}.{name}")
+
+
+def evaluate_patched(result, scenario):
+    def fail(message):
+        return {**result, "verdict": "FAIL", "outcome": message}
+
+    if result["batch"]["state"] != "SUCCEEDED" or result["runner_exit"]:
+        return fail(f"Patched write did not succeed ({result['batch']['state']}). See log")
+    if row_ids(result["after"]) != result["rows_after_success"]:
+        return fail("Unexpected final table rows")
+
+    jobs = result["jobs"]
+    reservation = result["run"]["job_reservation"]
+    load_jobs = [job for job in jobs if job["type"] == "LOAD"]
+
+    def check_job(label, candidates, check_requested=True, check_actual=True):
+        if len(candidates) != 1:
+            return f"Expected one {label} job, found {len(candidates)}"
+        job = candidates[0]
+        if (job["status"] or {}).get("state") != "DONE" or job["status"].get("errorResult"):
+            return f"{label} job did not finish successfully"
+        if check_requested and job["requested_reservation"] != reservation:
+            return f"{label} requested {job['requested_reservation']!r}, expected {reservation}"
+        if check_actual and not reservation_matches(job["actual_reservation"], reservation):
+            return f"{label} used {job['actual_reservation']!r}, expected {reservation}"
+        return None
+
+    queries = [job for job in jobs if job["type"] == "QUERY"]
+    merges = [job for job in queries if job_statement(job) == "MERGE"]
+    if scenario == "D2":
+        if load_jobs:
+            return fail("D2 unexpectedly submitted a LOAD job")
+        error = check_job("MERGE", [job for job in merges if not job["parent_job_id"]])
+    elif scenario == "I3":
+        error = check_job(
+            "temporary-table LOAD",
+            [job for job in load_jobs if job["write_disposition"] == "WRITE_TRUNCATE"],
+        )
+        if error:
+            return fail(error)
+        scripts = [
+            job for job in queries if job_statement(job) == "SCRIPT" and not job["parent_job_id"]
+        ]
+        error = check_job("SCRIPT", scripts, check_actual=False)
+        if error:
+            return fail(error)
+        parent_id = scripts[0]["job"]["jobId"]
+        error = check_job(
+            "MERGE child",
+            [job for job in merges if job["parent_job_id"] == parent_id],
+            check_requested=False,
+        )
+    else:
+        return fail("Patched validation supports D2 and I3")
+
+    if error:
+        return fail(error)
+    return {
+        **result,
+        "actual_outcome": "success",
+        "verdict": "PASS",
+        "outcome": "Write succeeded with the expected reservation routing",
+    }
+
+
 def evaluate(evidence, scenario, runner_exit):
     config = MANIFEST["scenarios"][scenario]
     result = {
@@ -56,6 +129,16 @@ def evaluate(evidence, scenario, runner_exit):
     if missing:
         return {**result, "verdict": "ERROR", "outcome": f"Missing or invalid evidence: {', '.join(missing)}"}
 
+    if result["execution"]["collection_exit"]:
+        return {**result, "verdict": "ERROR", "outcome": "Evidence collection failed"}
+
+    fixture_rows = {"existing": [1], "partitioned": [1, 2], "missing": None}
+    if row_ids(result["before"]) != fixture_rows[config["fixture"]]:
+        return {**result, "verdict": "ERROR", "outcome": "Unexpected starting table rows"}
+
+    if result["run"].get("job_reservation"):
+        return evaluate_patched(result, scenario)
+
     baseline = MANIFEST["baseline"]
     on_baseline = result["run"]["connector_version"] == baseline["connector_version"]
     expected = config.get("baseline_outcome") if on_baseline else None
@@ -63,14 +146,8 @@ def evaluate(evidence, scenario, runner_exit):
     result["reservation_configuration"] = baseline["reservation_configuration"]
     jobs = result["jobs"]
     state = result["batch"]["state"]
-    if result["execution"]["collection_exit"]:
-        return {**result, "verdict": "ERROR", "outcome": "Evidence collection failed"}
     if on_baseline and config["expected_jobs"] and not jobs:
         return {**result, "verdict": "ERROR", "outcome": "Expected BigQuery job evidence missing. See log"}
-
-    fixture_rows = {"existing": [1], "partitioned": [1, 2], "missing": None}
-    if row_ids(result["before"]) != fixture_rows[config["fixture"]]:
-        return {**result, "verdict": "ERROR", "outcome": "Unexpected starting table rows"}
 
     rejection = next((job for job in jobs if reservation_rejection(job)), None)
     if state == "SUCCEEDED" and runner_exit == 0:

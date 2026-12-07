@@ -28,6 +28,7 @@ else
 fi
 
 connector_version=${CONNECTOR_VERSION:-$(jq -er '.baseline.connector_version' "$spark_dir/scenarios.json")}
+connector_jar=${CONNECTOR_JAR_URI:-gs://spark-lib/bigquery/spark-4.2-bigquery-$connector_version.jar}
 config=$(terraform -chdir="$spark_dir/../terraform" output -json)
 project=$(jq -er '.dr_configuration.value.project_id' <<<"$config")
 dataset=$(jq -er '.dr_configuration.value.dataset_id' <<<"$config")
@@ -90,7 +91,10 @@ collect_jobs() {
 }
 
 collect() {
-  local status=0 attempt jobs job_status
+  local status=0 attempt jobs job_status minimum_jobs=1
+  if [[ -n "${CONNECTOR_JAR_URI:-}" && "${batch_status:-1}" == 0 ]]; then
+    minimum_jobs=$expected_jobs
+  fi
   echo "Batch $batch"
   gcloud dataproc batches describe "$batch" --project="$project" --region="$region" \
     --format='json(state,stateMessage,runtimeConfig.version)' |
@@ -105,7 +109,10 @@ collect() {
     if (( job_status != 0 )); then
       status=1
     fi
-    if [[ -n "$jobs" || "$expected_jobs" == 0 || "$attempt" == 3 || "$job_status" != 0 ]]; then
+    if (( expected_jobs == 0 || attempt == 3 || job_status != 0 )) ||
+      jq -se --argjson minimum "$minimum_jobs" '
+        length >= $minimum and ($minimum <= 1 or any(.[]; .statement_type == "MERGE"))
+      ' <<<"$jobs" >/dev/null; then
       if [[ -n "$jobs" ]]; then
         printf '%s\n' "$jobs"
       elif (( job_status == 0 )); then
@@ -130,6 +137,23 @@ if [[ "$scenario" == collect ]]; then
 fi
 
 reservation=$(jq -er '.dr_configuration.value.reservation' <<<"$config")
+job_reservation=""
+if [[ -n "${CONNECTOR_JAR_URI:-}" ]]; then
+  if [[ ! "${CONNECTOR_SHA:-}" =~ ^[0-9a-f]{40}$ || -z "${CONNECTOR_VERSION:-}" ]]; then
+    echo "Patched validation requires CONNECTOR_SHA and CONNECTOR_VERSION." >&2
+    exit 2
+  fi
+  case "$scenario" in
+    D2|I3) ;;
+    *) echo "Patched validation supports D2 and I3." >&2; exit 2 ;;
+  esac
+  job_reservation="projects/$project/locations/$region/reservations/$reservation"
+  write_config=$(jq -c --arg version "$connector_version" --arg reservation "$job_reservation" \
+    --arg scenario "$scenario" '
+    . + {expected_connector_version: $version, query_job_reservation: $reservation}
+    + (if $scenario == "I3" then {load_job_reservation: $reservation} else {} end)
+    ' <<<"$write_config")
+fi
 service_account=$(jq -er '.workload_service_account.value' <<<"$config")
 bucket=$(jq -er '.workload_bucket.value' <<<"$config")
 subnet=$(jq -er '.subnetwork.value' <<<"$config")
@@ -137,9 +161,11 @@ tag=$(jq -er '.network_tag.value' <<<"$config")
 attachment=$(bq_json show --dataset "$project:$dataset" | jq -r '.failoverReservationId // ""')
 jq -n --arg scenario "$scenario" --arg batch "$batch" --arg table "$table" \
   --arg project "$project" --arg region "$region" --arg version "$connector_version" \
-  --arg attachment "$attachment" \
+  --arg attachment "$attachment" --arg reservation "$job_reservation" \
+  --arg connector_sha "${CONNECTOR_SHA:-}" \
   '{scenario: $scenario, batch_id: $batch, table: $table, project: $project,
-    region: $region, connector_version: $version, failover_reservation: $attachment}' \
+    region: $region, connector_version: $version, failover_reservation: $attachment}
+    + (if $reservation == "" then {} else {connector_sha: $connector_sha, job_reservation: $reservation} end)' \
   > "$evidence_dir/run.json"
 if [[ "$attachment" != "$project.$reservation" ]]; then
   echo "Expected $project.$reservation as the failover reservation on $project.$dataset." >&2
@@ -179,7 +205,7 @@ gcloud dataproc batches submit pyspark "$entry_point" --batch="$batch" \
   --subnet="$subnet" --tags="$tag" --service-account="$service_account" \
   --user-workload-authentication-type=SERVICE_ACCOUNT \
   --properties=dataproc.artifacts.remove=spark-bigquery-connector \
-  --jars="gs://spark-lib/bigquery/spark-4.2-bigquery-$connector_version.jar" \
+  --jars="$connector_jar" \
   -- "$scenario" "$table" "$batch" "${bucket#gs://}" --write-config "$write_config" || batch_status=$?
 
 collection_status=0

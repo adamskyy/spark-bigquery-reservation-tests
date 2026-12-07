@@ -1,0 +1,144 @@
+name: Patched connector validation
+run-name: Patched connector validation (${{ inputs.connector_sha }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      connector_sha:
+        description: Full commit SHA from adamskyy/spark-bigquery-connector
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spark-bq-workload-01
+  cancel-in-progress: false
+
+env:
+  CONNECTOR_SHA: ${{ inputs.connector_sha }}
+  CONNECTOR_VERSION: 0.0.1-reservation-test-SNAPSHOT
+
+jobs:
+  build:
+    name: Build Spark 4.2 connector
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Validate connector SHA
+        shell: bash
+        run: |
+          if [[ ! "$CONNECTOR_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Enter a full 40-character connector commit SHA." >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          repository: adamskyy/spark-bigquery-connector
+          ref: ${{ inputs.connector_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Package the connector
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$CONNECTOR_SHA"
+          ./mvnw -B -ntp -N toolchains:generate-jdk-toolchains-xml -Dtoolchain.file=toolchains.xml
+          ./mvnw -B -ntp -t toolchains.xml '-Dtoolchain.jdk.version=[17,18)' \
+            -Drevision="$CONNECTOR_VERSION" -DskipUnitTests=true -DskipTests \
+            -Pdsv2_4.2 -pl .,spark-bigquery-dsv2/spark-4.2-bigquery -am package
+          jar="spark-bigquery-dsv2/spark-4.2-bigquery/target/spark-4.2-bigquery-$CONNECTOR_VERSION.jar"
+          unzip -p "$jar" spark-bigquery-connector.properties |
+            grep -Fx "connector.version=$CONNECTOR_VERSION"
+          cp "$jar" "$RUNNER_TEMP/connector.jar"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: patched-connector
+          path: ${{ runner.temp }}/connector.jar
+          if-no-files-found: error
+          overwrite: true
+
+  validate:
+    name: Validate D2 and I3 on Dataproc
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: patched-connector
+          path: ${{ runner.temp }}
+
+      - uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_TERRAFORM_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          install_components: bq
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+
+      - name: Stage the test JAR
+        shell: bash
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+        run: |
+          : "${TF_STATE_BUCKET:?Set the TF_STATE_BUCKET repository variable.}"
+          terraform -chdir=terraform init -input=false -lockfile=readonly \
+            -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="prefix=terraform/state"
+          bucket=$(terraform -chdir=terraform output -raw workload_bucket)
+          project=$(terraform -chdir=terraform output -raw project_id)
+          jar_uri="${bucket%/}/reservation-tests/connectors/$CONNECTOR_SHA/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.jar"
+          gcloud storage cp "$RUNNER_TEMP/connector.jar" "$jar_uri" --project="$project"
+          echo "CONNECTOR_JAR_URI=$jar_uri" >> "$GITHUB_ENV"
+
+      - name: Run and verify both scenarios
+        shell: bash
+        run: |
+          status=0
+          {
+            echo "### Patched connector reservation results"
+            echo
+            printf 'Connector commit: `%s`\n\n' "$CONNECTOR_SHA"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for scenario in D2 I3; do
+            export RESERVATION_TEST_EVIDENCE_DIR="$RUNNER_TEMP/patched-evidence/$scenario"
+            mkdir -p "$RESERVATION_TEST_EVIDENCE_DIR"
+            runner_exit=0
+            bash spark/run.sh "$scenario" 2>&1 |
+              tee "$RESERVATION_TEST_EVIDENCE_DIR/transcript.log" || runner_exit=$?
+            python3 spark/suite.py evaluate "$scenario" "$RESERVATION_TEST_EVIDENCE_DIR" "$runner_exit" \
+              || status=1
+            jq -r '"- **\(.scenario)** — \(.verdict): \(.outcome)"' \
+              "$RESERVATION_TEST_EVIDENCE_DIR/result.json" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$status"
+
+      - name: Upload reservation evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: patched-reservation-evidence-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/patched-evidence/
+          if-no-files-found: warn
