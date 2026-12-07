@@ -69,14 +69,8 @@ if [[ $(jq 'length' <<<"$replicas") -gt 0 ]]; then
   fi
 fi
 
-attachment=$(query --parameter="dataset::${dataset_id}" \
-  "SELECT option_value
-   FROM \`${PROJECT_ID}.region-${primary}\`.INFORMATION_SCHEMA.SCHEMATA_OPTIONS
-   WHERE schema_name = @dataset AND option_name = 'failover_reservation'" |
-  jq -er '
-    if type != "array" or length > 1 then error("Unexpected attachment metadata")
-    elif length == 0 then ""
-    else .[0].option_value | strings | gsub("^\"|\"$"; "") end')
+attachment=$(bq --format=prettyjson show --dataset=true "${PROJECT_ID}:${dataset_id}" |
+  jq -er 'objects | .failoverReservationId | if . == null then "" else strings end')
 secondaries=$(jq -c '[.[] | select((.replica_primary_assigned | tostring) == "false")]' <<<"$replicas")
 if [[ -z "$attachment" && $(jq 'length' <<<"$secondaries") -eq 0 ]]; then
   echo "The dataset has no DR attachment or secondary replica."

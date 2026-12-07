@@ -37,14 +37,8 @@ query() {
 }
 
 attachment() {
-  query --parameter="dataset::${DATASET_ID}" \
-    "SELECT option_value
-     FROM \`${PROJECT_ID}.region-${PRIMARY_LOCATION}\`.INFORMATION_SCHEMA.SCHEMATA_OPTIONS
-     WHERE schema_name = @dataset AND option_name = 'failover_reservation'" |
-    jq -er '
-      if type != "array" or length > 1 then error("Unexpected attachment metadata")
-      elif length == 0 then ""
-      else .[0].option_value | strings | gsub("^\"|\"$"; "") end'
+  bq --format=prettyjson show --dataset=true "${PROJECT_ID}:${DATASET_ID}" |
+    jq -er 'objects | .failoverReservationId | if . == null then "" else strings end'
 }
 
 replica_status() {
@@ -61,21 +55,24 @@ if [[ -n "$current" && "$current" != "$expected" ]]; then
   exit 1
 fi
 
-reservation=$(query --parameter="reservation::${RESERVATION}" \
-  "SELECT reservation_name, edition, slot_capacity, autoscale.max_slots AS autoscale_max_slots,
-          primary_location, secondary_location, ignore_idle_slots
-   FROM \`${PROJECT_ID}.region-${PRIMARY_LOCATION}\`.INFORMATION_SCHEMA.RESERVATIONS
-   WHERE reservation_name = @reservation")
+reservation=$(bq --project_id="$PROJECT_ID" --location="$PRIMARY_LOCATION" --format=prettyjson \
+  show --reservation=true "$RESERVATION") || {
+  printf 'Could not read reservation %s in %s.\n%s\n' "$expected" "$PRIMARY_LOCATION" "$reservation" >&2
+  exit 1
+}
 jq -e --arg primary "$PRIMARY_LOCATION" --arg secondary "$SECONDARY_LOCATION" '
-  type == "array" and length == 1 and
-  .[0].edition == "ENTERPRISE_PLUS" and
-  (.[0].slot_capacity | tonumber) == 0 and
-  (.[0].autoscale_max_slots | tonumber) == 50 and
-  (.[0].primary_location | ascii_downcase) == $primary and
-  (.[0].secondary_location | ascii_downcase) == $secondary and
-  (.[0].ignore_idle_slots | tostring) == "false"
+  type == "object" and
+  .edition == "ENTERPRISE_PLUS" and
+  (.slotCapacity == null or (.slotCapacity | tostring) == "0") and
+  (.autoscale.maxSlots | tostring) == "50" and
+  ((.primaryLocation // "") | ascii_downcase) == $primary and
+  ((.secondaryLocation // "") | ascii_downcase) == $secondary and
+  (.ignoreIdleSlots == null or .ignoreIdleSlots == false)
 ' <<<"$reservation" >/dev/null || {
-  echo "The reservation does not match the test configuration." >&2
+  printf 'Reservation %s must have edition ENTERPRISE_PLUS, 0 baseline slots, 50 autoscale slots, primary %s, secondary %s, and idle slot sharing enabled.\n' \
+    "$expected" "$PRIMARY_LOCATION" "$SECONDARY_LOCATION" >&2
+  jq -c '{edition, slotCapacity, autoscaleMaxSlots: .autoscale.maxSlots, primaryLocation, secondaryLocation, ignoreIdleSlots}' \
+    <<<"$reservation" >&2
   exit 1
 }
 
