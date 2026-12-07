@@ -1,5 +1,6 @@
 resource "google_project_service" "required" {
   for_each = toset([
+    "biglake.googleapis.com",
     "bigquery.googleapis.com",
     "bigqueryreservation.googleapis.com",
     "bigquerystorage.googleapis.com",
