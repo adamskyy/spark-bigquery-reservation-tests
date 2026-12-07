@@ -120,7 +120,7 @@ if [[ "$scenario" != D5 ]]; then
   fi
   echo "Setup query job ${batch}_setup"
   bq_json --job_id="${batch}_setup" query --use_legacy_sql=false \
-    --reservation_id="$project.$region:$reservation" "
+    --reservation_id="$project:$region.$reservation" "
     CREATE TABLE \`$table\` $partition AS
     SELECT 1 AS id, 'old' AS payload, DATE '2026-01-01' AS event_date
     $second_row"
