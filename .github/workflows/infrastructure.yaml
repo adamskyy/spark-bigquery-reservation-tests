@@ -1,0 +1,67 @@
+name: Infrastructure
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+  GCP_TERRAFORM_SA: ${{ vars.GCP_TERRAFORM_SA }}
+  TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+
+jobs:
+  check-gcp-access:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ env.GCP_WIF_PROVIDER }}
+          service_account: ${{ env.GCP_TERRAFORM_SA }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Write test object
+        id: upload
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          printf 'WIF check %s/%s\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > expected.txt
+
+          gcloud storage cp expected.txt \
+            "gs://${TF_STATE_BUCKET}/bootstrap-checks/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.txt"
+
+      - name: Read and verify test object
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          gcloud storage cat \
+            "gs://${TF_STATE_BUCKET}/bootstrap-checks/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.txt" \
+            > actual.txt
+
+          cmp expected.txt actual.txt
+
+      - name: Remove test object
+        if: ${{ always() && steps.upload.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          gcloud storage rm \
+            "gs://${TF_STATE_BUCKET}/bootstrap-checks/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.txt"
