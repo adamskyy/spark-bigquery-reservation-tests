@@ -5,10 +5,12 @@ on:
   workflow_dispatch:
     inputs:
       scenario:
-        description: Scenario to run
+        description: Run the full suite or select one scenario
         required: true
+        default: all
         type: choice
         options:
+          - all
           - D1
           - D2
           - D3
@@ -27,7 +29,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.value }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Select scenarios
+        id: matrix
+        env:
+          SCENARIO: ${{ inputs.scenario }}
+        run: |
+          matrix=$(python3 spark/suite.py plan "$SCENARIO")
+          echo "value=$matrix" >> "$GITHUB_OUTPUT"
+
   scenario:
+    name: Scenario ${{ matrix.scenario }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ubuntu-latest
     timeout-minutes: 75
     defaults:
@@ -66,30 +88,72 @@ jobs:
             -backend-config="bucket=${TF_STATE_BUCKET}" \
             -backend-config="prefix=terraform/state"
 
+      - name: Verify the failover dataset and reservation
+        run: |
+          config=$(terraform -chdir=terraform output -json dr_configuration)
+          export PROJECT_ID="$(jq -er '.project_id' <<<"$config")"
+          export DATASET_ID="$(jq -er '.dataset_id' <<<"$config")"
+          export PRIMARY_LOCATION="$(jq -er '.primary_location' <<<"$config")"
+          export SECONDARY_LOCATION="$(jq -er '.secondary_location' <<<"$config")"
+          export RESERVATION="$(jq -er '.reservation' <<<"$config")"
+          bash terraform/scripts/configure_dataset_dr.sh --verify-only
+
       - name: Run scenario
         id: run
         env:
-          SCENARIO: ${{ inputs.scenario }}
-        run: bash spark/run.sh "$SCENARIO" 2>&1 | tee "$RUNNER_TEMP/reservation-test.log"
+          SCENARIO: ${{ matrix.scenario }}
+          RESERVATION_TEST_EVIDENCE_DIR: ${{ runner.temp }}/reservation-test
+        run: |
+          mkdir -p "$RESERVATION_TEST_EVIDENCE_DIR"
+          runner_exit=0
+          bash spark/run.sh "$SCENARIO" 2>&1 |
+            tee "$RESERVATION_TEST_EVIDENCE_DIR/transcript.log" || runner_exit=$?
+          python3 spark/suite.py evaluate "$SCENARIO" "$RESERVATION_TEST_EVIDENCE_DIR" "$runner_exit"
 
       - name: Upload evidence
-        id: evidence
         if: ${{ !cancelled() && (steps.run.outcome == 'success' || steps.run.outcome == 'failure') }}
         uses: actions/upload-artifact@v7
         with:
-          name: reservation-test-${{ inputs.scenario }}-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/reservation-test.log
+          name: reservation-test-${{ matrix.scenario }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/reservation-test/result.json
+            ${{ runner.temp }}/reservation-test/transcript.log
           if-no-files-found: error
 
+  summary:
+    name: Suite results
+    needs: [plan, scenario]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download scenario evidence
+        uses: actions/download-artifact@v8
+        with:
+          pattern: reservation-test-*-attempt-*
+          path: ${{ runner.temp }}/scenario-evidence
+
       - name: Write run summary
-        if: ${{ !cancelled() && steps.evidence.outcome == 'success' }}
+        id: report
+        if: ${{ !cancelled() }}
         env:
           SCENARIO: ${{ inputs.scenario }}
-          RUN_OUTCOME: ${{ steps.run.outcome }}
-          EVIDENCE_URL: ${{ steps.evidence.outputs.artifact-url }}
+          MATRIX_STATUS: ${{ needs.scenario.result }}
         run: |
-          {
-            printf '## Reservation test %s\n\n' "$SCENARIO"
-            printf 'Runner outcome **%s**. [Download the transcript with Spark logs](%s).\n\n' "$RUN_OUTCOME" "$EVIDENCE_URL"
-            sed -e '/^Spark driver log$/,$d' -e 's/^/    /' "$RUNNER_TEMP/reservation-test.log"
-          } >> "$GITHUB_STEP_SUMMARY"
+          report_exit=0
+          python3 spark/suite.py summarize "$SCENARIO" "$RUNNER_TEMP/scenario-evidence" \
+            "$RUNNER_TEMP/suite-results" "$MATRIX_STATUS" || report_exit=$?
+          cat "$RUNNER_TEMP/suite-results/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          exit "$report_exit"
+
+      - name: Upload suite results
+        if: ${{ !cancelled() && (steps.report.outcome == 'success' || steps.report.outcome == 'failure') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: spark-bigquery-reservation-results-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/suite-results
+          if-no-files-found: error

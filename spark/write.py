@@ -1,32 +1,40 @@
 import argparse
 import json
 from datetime import date
+from pathlib import Path
 
 from pyspark.sql import SparkSession
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("scenario", choices=("D1", "D2", "D3", "D4", "D5", "I1", "I2", "I3"))
+    parser.add_argument("scenario")
     parser.add_argument("table")
     parser.add_argument("batch")
     parser.add_argument("bucket")
+    parser.add_argument("--write-config", type=json.loads)
     args = parser.parse_args()
 
-    direct = args.scenario.startswith("D")
-    mode = "append" if args.scenario in ("D1", "D4", "I1") else "overwrite"
-    partition_mode = "dynamic" if args.scenario in ("D3", "I3") else "static"
+    write = args.write_config
+    if write is None:
+        manifest = json.loads(Path(__file__).with_name("scenarios.json").read_text())
+        if args.scenario not in manifest["scenarios"]:
+            parser.error(f"unknown scenario {args.scenario}")
+        write = manifest["scenarios"][args.scenario]["write"]
+
+    mode = write["mode"]
+    partition_mode = write["partition_overwrite_mode"]
     options = {
         "table": args.table,
         "parentProject": args.table.split(".", 1)[0],
-        "writeMethod": "direct" if direct else "indirect",
+        "writeMethod": write["method"],
         "bigQueryJobLabel.reservation_test": args.batch,
     }
-    if direct:
-        options["writeAtLeastOnce"] = "true" if args.scenario == "D4" else "false"
+    if write["method"] == "direct":
+        options["writeAtLeastOnce"] = str(write["write_at_least_once"]).lower()
     else:
         options["temporaryGcsBucket"] = args.bucket
-        options["intermediateFormat"] = "parquet"
+        options["intermediateFormat"] = write["intermediate_format"]
 
     spark = SparkSession.builder.appName(args.batch).getOrCreate()
     spark.conf.set("spark.sql.sources.partitionOverwriteMode", partition_mode)

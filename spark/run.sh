@@ -2,17 +2,32 @@
 set -euo pipefail
 
 scenario=${1:-}
+spark_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+expected_jobs=0
 case "$scenario" in
-  D[1-5]|I[1-3])
+  collect) batch=${2:?Pass the batch ID printed by the run.} ;;
+  *)
+    scenario_config=$(jq -ce --arg scenario "$scenario" '.scenarios[$scenario]' "$spark_dir/scenarios.json") || {
+      echo "Pass a scenario from spark/scenarios.json or use collect BATCH_ID." >&2
+      exit 2
+    }
+    fixture=$(jq -er '.fixture' <<<"$scenario_config")
+    write_config=$(jq -ce '.write' <<<"$scenario_config")
+    expected_jobs=$(jq -er '.expected_jobs | length' <<<"$scenario_config")
     suffix=$(python3 -c 'from uuid import uuid4; print(uuid4().hex[:12])')
     batch="bqr-$(printf '%s' "$scenario" | tr '[:upper:]' '[:lower:]')-$suffix"
     ;;
-  collect) batch=${2:?Pass the batch ID printed by the run.} ;;
-  *) echo "Usage: bash spark/run.sh D1|D2|D3|D4|D5|I1|I2|I3 or bash spark/run.sh collect BATCH_ID" >&2; exit 2 ;;
 esac
 
-connector_version=${CONNECTOR_VERSION:-0.46.0}
-spark_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+if [[ -n "${RESERVATION_TEST_EVIDENCE_DIR:-}" ]]; then
+  evidence_dir=$RESERVATION_TEST_EVIDENCE_DIR
+  mkdir -p -- "$evidence_dir"
+else
+  evidence_dir=$(mktemp -d)
+  trap 'rm -rf -- "$evidence_dir"' EXIT
+fi
+
+connector_version=${CONNECTOR_VERSION:-$(jq -er '.baseline.connector_version' "$spark_dir/scenarios.json")}
 config=$(terraform -chdir="$spark_dir/../terraform" output -json)
 project=$(jq -er '.dr_configuration.value.project_id' <<<"$config")
 dataset=$(jq -er '.dr_configuration.value.dataset_id' <<<"$config")
@@ -54,10 +69,7 @@ collect_jobs() {
     SELECT job_id FROM recent
     WHERE job_id IN (SELECT job_id FROM tagged) OR parent_job_id IN (SELECT job_id FROM tagged)
     ORDER BY creation_time, job_id" | jq -r '.[].job_id') || return 1
-  if [[ -z "$job_ids" ]]; then
-    echo "No connector jobs are visible. Check the driver log below for submission errors."
-    return
-  fi
+  [[ -n "$job_ids" ]] || return 0
   while IFS= read -r job; do
     bq_json show --job "$job" | jq '{
       job: .jobReference,
@@ -78,14 +90,32 @@ collect_jobs() {
 }
 
 collect() {
-  local status=0
+  local status=0 attempt jobs job_status
   echo "Batch $batch"
   gcloud dataproc batches describe "$batch" --project="$project" --region="$region" \
-    --format='json(state,stateMessage,runtimeConfig.version)' || status=1
+    --format='json(state,stateMessage,runtimeConfig.version)' |
+    tee "$evidence_dir/batch.json" || status=1
   echo "After write ($table)"
-  snapshot || status=1
+  snapshot | tee "$evidence_dir/after.json" || status=1
   echo "Connector BigQuery jobs"
-  collect_jobs || status=1
+  # BigQuery job metadata can arrive after Dataproc reports a terminal state.
+  for attempt in 1 2 3; do
+    job_status=0
+    jobs=$(collect_jobs) || job_status=$?
+    if (( job_status != 0 )); then
+      status=1
+    fi
+    if [[ -n "$jobs" || "$expected_jobs" == 0 || "$attempt" == 3 || "$job_status" != 0 ]]; then
+      if [[ -n "$jobs" ]]; then
+        printf '%s\n' "$jobs"
+      elif (( job_status == 0 )); then
+        echo "No connector jobs are visible."
+      fi
+      jq -s '.' <<<"$jobs" > "$evidence_dir/jobs.json" || status=1
+      break
+    fi
+    sleep 5
+  done
   echo "Spark driver log"
   gcloud logging read \
     "resource.type=\"cloud_dataproc_batch\" AND resource.labels.location=\"$region\" AND resource.labels.batch_id=\"$batch\" AND log_id(\"dataproc.googleapis.com/output\")" \
@@ -105,16 +135,22 @@ bucket=$(jq -er '.workload_bucket.value' <<<"$config")
 subnet=$(jq -er '.subnetwork.value' <<<"$config")
 tag=$(jq -er '.network_tag.value' <<<"$config")
 attachment=$(bq_json show --dataset "$project:$dataset" | jq -r '.failoverReservationId // ""')
+jq -n --arg scenario "$scenario" --arg batch "$batch" --arg table "$table" \
+  --arg project "$project" --arg region "$region" --arg version "$connector_version" \
+  --arg attachment "$attachment" \
+  '{scenario: $scenario, batch_id: $batch, table: $table, project: $project,
+    region: $region, connector_version: $version, failover_reservation: $attachment}' \
+  > "$evidence_dir/run.json"
 if [[ "$attachment" != "$project.$reservation" ]]; then
   echo "Expected $project.$reservation as the failover reservation on $project.$dataset." >&2
   exit 1
 fi
 
 echo "Batch $batch, scenario $scenario, connector $connector_version, failover reservation $attachment"
-if [[ "$scenario" != D5 ]]; then
+if [[ "$fixture" != missing ]]; then
   partition=""
   second_row=""
-  if [[ "$scenario" == D3 || "$scenario" == I3 ]]; then
+  if [[ "$fixture" == partitioned ]]; then
     partition="PARTITION BY event_date"
     second_row="UNION ALL SELECT 2, 'keep', DATE '2026-01-02'"
   fi
@@ -129,8 +165,9 @@ fi
 echo "Before write ($table)"
 before=$(snapshot)
 printf '%s\n' "$before"
-if [[ "$scenario" == D5 && "$before" != null ]]; then
-  echo "D5 requires a missing target table." >&2
+printf '%s\n' "$before" > "$evidence_dir/before.json"
+if [[ "$fixture" == missing && "$before" != null ]]; then
+  echo "$scenario requires a missing target table." >&2
   exit 1
 fi
 
@@ -143,10 +180,12 @@ gcloud dataproc batches submit pyspark "$entry_point" --batch="$batch" \
   --user-workload-authentication-type=SERVICE_ACCOUNT \
   --properties=dataproc.artifacts.remove=spark-bigquery-connector \
   --jars="gs://spark-lib/bigquery/spark-4.2-bigquery-$connector_version.jar" \
-  -- "$scenario" "$table" "$batch" "${bucket#gs://}" || batch_status=$?
+  -- "$scenario" "$table" "$batch" "${bucket#gs://}" --write-config "$write_config" || batch_status=$?
 
 collection_status=0
 collect || collection_status=$?
+jq -n --argjson submission "$batch_status" --argjson collection "$collection_status" \
+  '{submission_exit: $submission, collection_exit: $collection}' > "$evidence_dir/execution.json"
 if (( batch_status != 0 )); then
   exit "$batch_status"
 fi
