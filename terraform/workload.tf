@@ -22,6 +22,7 @@ resource "google_project_iam_member" "spark" {
   for_each = toset([
     "roles/bigquery.jobUser",
     "roles/dataproc.serverlessNode",
+    "roles/dataprocrm.nodeServiceAgent",
   ])
 
   project = var.project_id
@@ -39,6 +40,12 @@ resource "google_bigquery_dataset_iam_member" "spark" {
 resource "google_storage_bucket_iam_member" "spark" {
   bucket = google_storage_bucket.workload.name
   role   = "roles/storage.objectAdmin"
+  member = "serviceAccount:${google_service_account.spark.email}"
+}
+
+resource "google_storage_bucket_iam_member" "spark_bucket_viewer" {
+  bucket = google_storage_bucket.workload.name
+  role   = "roles/storage.bucketViewer"
   member = "serviceAccount:${google_service_account.spark.email}"
 }
 
