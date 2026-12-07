@@ -1,0 +1,95 @@
+name: Spark BigQuery reservation tests
+run-name: Reservation test ${{ inputs.scenario }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: Scenario to run
+        required: true
+        type: choice
+        options:
+          - D1
+          - D2
+          - D3
+          - D4
+          - D5
+          - I1
+          - I2
+          - I3
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: spark-bq-workload-01
+  cancel-in-progress: false
+
+jobs:
+  scenario:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_TERRAFORM_SA }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          install_components: bq
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+
+      - name: Read deployed infrastructure
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+        run: |
+          : "${TF_STATE_BUCKET:?Set the TF_STATE_BUCKET repository variable.}"
+          terraform -chdir=terraform init -input=false -lockfile=readonly \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="prefix=terraform/state"
+
+      - name: Run scenario
+        id: run
+        env:
+          SCENARIO: ${{ inputs.scenario }}
+        run: bash spark/run.sh "$SCENARIO" 2>&1 | tee "$RUNNER_TEMP/reservation-test.log"
+
+      - name: Upload evidence
+        id: evidence
+        if: ${{ !cancelled() && (steps.run.outcome == 'success' || steps.run.outcome == 'failure') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: reservation-test-${{ inputs.scenario }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/reservation-test.log
+          if-no-files-found: error
+
+      - name: Write run summary
+        if: ${{ !cancelled() && steps.evidence.outcome == 'success' }}
+        env:
+          SCENARIO: ${{ inputs.scenario }}
+          RUN_OUTCOME: ${{ steps.run.outcome }}
+          EVIDENCE_URL: ${{ steps.evidence.outputs.artifact-url }}
+        run: |
+          {
+            printf '## Reservation test %s\n\n' "$SCENARIO"
+            printf 'Runner outcome **%s**. [Download the transcript with Spark logs](%s).\n\n' "$RUN_OUTCOME" "$EVIDENCE_URL"
+            sed -e '/^Spark driver log$/,$d' -e 's/^/    /' "$RUNNER_TEMP/reservation-test.log"
+          } >> "$GITHUB_STEP_SUMMARY"
