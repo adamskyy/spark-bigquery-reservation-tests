@@ -121,6 +121,11 @@ def check_routed_job(
 def check_path(scenario: Scenario, run: Run, jobs: list[Job]) -> bool:
     """Return whether the batch should succeed. Raise ValueError for inconsistent job evidence."""
     roots = [job for job in jobs if not job["parent_job_id"]]
+    root_ids = {job["job"]["jobId"] for job in roots}
+    for job in jobs:
+        parent = job["parent_job_id"]
+        if parent and parent not in root_ids:
+            raise ValueError(f"Missing parent {parent} for job {job['job']['jobId']}")
     options = run["reservations"]
     for index, stage in enumerate(scenario["stages"]):
         if index >= len(roots) or stage_name(roots[index]) != stage:
@@ -219,7 +224,8 @@ def main() -> int:
         run, jobs = read("run"), read("jobs")
         if args.command == "ready":
             check_path(scenario, run, jobs)
-            return 0
+            # Give late metadata the full polling window before accepting zero jobs.
+            return 0 if jobs else 1
         execution = read("execution")
         if execution["collection_exit"]:
             raise ValueError("Evidence collection failed")

@@ -25,23 +25,66 @@ concurrency:
   group: spark-bq-workload-01
   cancel-in-progress: false
 
+env:
+  CONNECTOR_SHA: ${{ inputs.connector_sha }}
+  CONNECTOR_VERSION: ${{ inputs.connector_sha && format('0.0.1-{0}-SNAPSHOT', inputs.connector_sha) || inputs.release }}
+
 jobs:
   build:
     if: inputs.connector_sha != ''
-    uses: ./.github/workflows/build-connector.yaml
-    with:
-      connector_sha: ${{ inputs.connector_sha }}
+    name: Build Spark 4.2 connector
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Validate connector SHA
+        shell: bash
+        run: |
+          if [[ ! "$CONNECTOR_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Enter a full 40-character connector commit SHA." >&2
+            exit 1
+          fi
 
-  validate:
+      - uses: actions/checkout@v7
+        with:
+          repository: adamskyy/spark-bigquery-connector
+          ref: ${{ inputs.connector_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Package the connector
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$CONNECTOR_SHA"
+          ./mvnw -B -ntp -N toolchains:generate-jdk-toolchains-xml -Dtoolchain.file=toolchains.xml
+          ./mvnw -B -ntp -t toolchains.xml '-Dtoolchain.jdk.version=[17,18)' \
+            -Drevision="$CONNECTOR_VERSION" -DskipUnitTests=true -DskipTests \
+            -Pdsv2_4.2 -pl .,spark-bigquery-dsv2/spark-4.2-bigquery -am package
+          jar="spark-bigquery-dsv2/spark-4.2-bigquery/target/spark-4.2-bigquery-$CONNECTOR_VERSION.jar"
+          unzip -p "$jar" spark-bigquery-connector.properties |
+            grep -Fx "connector.version=$CONNECTOR_VERSION"
+          cp "$jar" "$RUNNER_TEMP/connector.jar"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: patched-connector
+          path: ${{ runner.temp }}/connector.jar
+          if-no-files-found: error
+          overwrite: true
+
+  prepare:
+    name: Prepare reservation tests
     needs: build
     if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 300
-    env:
-      CONNECTOR_SHA: ${{ inputs.connector_sha }}
-      CONNECTOR_VERSION: ${{ inputs.connector_sha && format('0.0.1-{0}-SNAPSHOT', inputs.connector_sha) || inputs.release }}
-      RESERVATION_MODE: ${{ inputs.reservations }}
-      SELECTION: ${{ inputs.scenario }}
+    timeout-minutes: 45
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+      config: ${{ steps.infrastructure.outputs.config }}
+      jar: ${{ steps.stage.outputs.jar }}
     permissions:
       contents: read
       id-token: write
@@ -52,6 +95,17 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - name: Select scenarios
+        id: select
+        env:
+          SELECTION: ${{ inputs.scenario }}
+        run: |
+          matrix=$(jq -ce --arg id "$SELECTION" '
+            {include: [to_entries[] | select($id == "all" or .key == $id) |
+              {id: .key, name: .value.name}]} | select(.include | length > 0)
+          ' spark/scenarios.json) || { echo "Unknown scenario: $SELECTION" >&2; exit 1; }
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@v8
         if: inputs.connector_sha != ''
@@ -76,7 +130,7 @@ jobs:
           terraform_wrapper: false
 
       - name: Read and verify deployed infrastructure
-        shell: bash
+        id: infrastructure
         env:
           TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
         run: |
@@ -84,46 +138,76 @@ jobs:
           terraform -chdir=terraform init -input=false -lockfile=readonly \
             -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="prefix=terraform/state"
           bash terraform/scripts/verify.sh
+          config=$(terraform -chdir=terraform output -json | jq -c '{dr_configuration, workload_service_account, workload_bucket, subnetwork, network_tag}')
+          echo "config=$config" >> "$GITHUB_OUTPUT"
 
       - name: Stage the custom connector
+        id: stage
         if: inputs.connector_sha != ''
         run: |
           bucket=$(terraform -chdir=terraform output -raw workload_bucket)
           project=$(terraform -chdir=terraform output -raw project_id)
           jar_uri="${bucket%/}/reservation-tests/connectors/$CONNECTOR_SHA/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.jar"
           gcloud storage cp "$RUNNER_TEMP/connector.jar" "$jar_uri" --project="$project"
-          echo "CONNECTOR_JAR_URI=$jar_uri" >> "$GITHUB_ENV"
+          echo "jar=$jar_uri" >> "$GITHUB_OUTPUT"
 
-      - name: Run selected scenarios
+  scenario:
+    needs: prepare
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    name: ${{ matrix.id }} · ${{ matrix.name }} (${{ inputs.reservations }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_TERRAFORM_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          install_components: bq
+
+      - name: Run scenario
+        id: test
+        shell: bash
+        env:
+          SCENARIO: ${{ matrix.id }}
+          RESERVATION_MODE: ${{ inputs.reservations }}
+          RESERVATION_TEST_CONFIG: ${{ needs.prepare.outputs.config }}
+          CONNECTOR_JAR_URI: ${{ needs.prepare.outputs.jar }}
+          RESERVATION_TEST_EVIDENCE_DIR: ${{ runner.temp }}/evidence
         run: |
-          if [[ "$SELECTION" == all ]]; then
-            mapfile -t scenarios < <(jq -r 'keys[]' spark/scenarios.json)
-          else
-            jq -e --arg id "$SELECTION" 'has($id)' spark/scenarios.json >/dev/null
-            scenarios=("$SELECTION")
-          fi
+          mkdir -p "$RESERVATION_TEST_EVIDENCE_DIR"
           status=0
-          printf 'Connector `%s`, reservations `%s`\n\n' "$CONNECTOR_VERSION" "$RESERVATION_MODE" >> "$GITHUB_STEP_SUMMARY"
-          {
-            echo '| Scenario | Batch | Jobs | Final IDs | Verdict | Explanation |'
-            echo '| --- | --- | --- | --- | --- | --- |'
-          } >> "$GITHUB_STEP_SUMMARY"
-          for scenario in "${scenarios[@]}"; do
-            export RESERVATION_TEST_EVIDENCE_DIR="$RUNNER_TEMP/evidence/$scenario"
-            mkdir -p "$RESERVATION_TEST_EVIDENCE_DIR"
-            log="$RESERVATION_TEST_EVIDENCE_DIR/transcript.log"
-            bash spark/run.sh "$scenario" 2>&1 | tee "$log" || true
-            python3 spark/suite.py evaluate "$scenario" "$RESERVATION_TEST_EVIDENCE_DIR" || status=1
-            jq -r --arg id "$scenario" '
-              [$id, .batch, ((.stages // []) | join(" → ")), ((.rows // []) | join(", ")), .verdict, .outcome]
-              | "| " + (map(. // "—" | gsub("[|\n]"; " ")) | join(" | ")) + " |"' \
-              "$RESERVATION_TEST_EVIDENCE_DIR/result.json" >> "$GITHUB_STEP_SUMMARY"
-          done
+          bash spark/run.sh "$SCENARIO" 2>&1 | tee "$RESERVATION_TEST_EVIDENCE_DIR/transcript.log" || status=$?
+          result="$RESERVATION_TEST_EVIDENCE_DIR/result.json"
+          if [[ ! -s "$result" ]]; then
+            echo '{"verdict":"ERROR","outcome":"Run stopped before evaluation. See transcript.log"}' > "$result"
+            status=1
+          fi
+          printf 'Connector `%s`\n\n' "$CONNECTOR_VERSION" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '"**\(.verdict)** — \(.outcome)", "",
+            "- Dataproc batch: \(.batch // "—")",
+            "- BigQuery jobs: \(if .stages == [] then "none" elif .stages then .stages | join(" → ") else "—" end)",
+            "- Final row IDs: \(if .rows then .rows | join(", ") else "—" end)"' "$result" >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
       - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.test.outcome != 'skipped' }}
         with:
-          name: reservation-evidence-attempt-${{ github.run_attempt }}
+          name: reservation-evidence-${{ matrix.id }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/evidence/
-          if-no-files-found: warn
+          if-no-files-found: error

@@ -16,17 +16,13 @@ case "$scenario" in
     ;;
 esac
 
-if [[ -n "${RESERVATION_TEST_EVIDENCE_DIR:-}" ]]; then
-  evidence_dir=$RESERVATION_TEST_EVIDENCE_DIR
-  mkdir -p -- "$evidence_dir"
-else
-  evidence_dir=$(mktemp -d)
-  trap 'rm -rf -- "$evidence_dir"' EXIT
-fi
+evidence_dir=${RESERVATION_TEST_EVIDENCE_DIR:-$(mktemp -d)}
+mkdir -p -- "$evidence_dir"
+echo "Evidence directory: $evidence_dir"
 
 connector_version=${CONNECTOR_VERSION:-0.46.0}
 connector_jar=${CONNECTOR_JAR_URI:-gs://spark-lib/bigquery/spark-4.2-bigquery-$connector_version.jar}
-config=$(terraform -chdir="$spark_dir/../terraform" output -json)
+config=${RESERVATION_TEST_CONFIG:-$(terraform -chdir="$spark_dir/../terraform" output -json)}
 project=$(jq -er '.dr_configuration.value.project_id' <<<"$config")
 dataset=$(jq -er '.dr_configuration.value.dataset_id' <<<"$config")
 region=$(jq -er '.dr_configuration.value.primary_location' <<<"$config")
@@ -88,7 +84,7 @@ collect_jobs() {
 }
 
 collect() {
-  local status=0 attempt jobs job_status
+  local status=0 attempt
   echo "Batch $batch"
   gcloud dataproc batches describe "$batch" --project="$project" --region="$region" \
     --format='json(state,stateMessage,runtimeConfig.version)' |
@@ -98,14 +94,9 @@ collect() {
   echo "Connector BigQuery jobs"
   # BigQuery job metadata can arrive after Dataproc reports a terminal state.
   for attempt in 1 2 3; do
-    job_status=0
-    jobs=$(collect_jobs) || job_status=$?
-    if (( job_status != 0 )); then
-      status=1
-    fi
-    jq -s '.' <<<"$jobs" > "$evidence_dir/jobs.json" || status=1
+    collect_jobs | jq -s '.' > "$evidence_dir/jobs.json" || status=1
     if (( attempt == 3 || status != 0 )) || [[ "$scenario" == collect ]] ||
-      { [[ -n "$jobs" ]] && python3 "$spark_dir/suite.py" ready "$scenario" "$evidence_dir"; }; then
+      python3 "$spark_dir/suite.py" ready "$scenario" "$evidence_dir"; then
       cat "$evidence_dir/jobs.json"
       break
     fi
@@ -201,7 +192,4 @@ collection_status=0
 collect || collection_status=$?
 jq -n --argjson submission "$batch_status" --argjson collection "$collection_status" \
   '{submission_exit: $submission, collection_exit: $collection}' > "$evidence_dir/execution.json"
-if (( batch_status != 0 )); then
-  exit "$batch_status"
-fi
-exit "$collection_status"
+python3 "$spark_dir/suite.py" evaluate "$scenario" "$evidence_dir"

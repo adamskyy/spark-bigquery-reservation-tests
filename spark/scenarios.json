@@ -1,10 +1,10 @@
 {
-  "D1": {"fixture": "existing", "method": "direct", "mode": "append", "stages": [], "rows": [1, 10]},
-  "D2": {"fixture": "existing", "method": "direct", "mode": "overwrite", "stages": ["MERGE"], "rows": [10]},
-  "D3": {"fixture": "partitioned", "method": "direct", "mode": "overwrite", "partition_mode": "dynamic", "stages": ["SCRIPT"], "rows": [2, 10]},
-  "D4": {"fixture": "existing", "method": "direct", "mode": "append", "options": {"writeAtLeastOnce": "true"}, "stages": ["SELECT"], "rows": [1, 10]},
-  "D5": {"fixture": "missing", "method": "direct", "mode": "overwrite", "stages": [], "rows": [10]},
-  "I1": {"fixture": "existing", "method": "indirect", "mode": "append", "stages": ["LOAD"], "rows": [1, 10]},
-  "I2": {"fixture": "existing", "method": "indirect", "mode": "overwrite", "stages": ["LOAD"], "rows": [10]},
-  "I3": {"fixture": "partitioned", "method": "indirect", "mode": "overwrite", "partition_mode": "dynamic", "stages": ["LOAD", "SCRIPT"], "rows": [2, 10]}
+  "D1": {"name": "Direct append", "fixture": "existing", "method": "direct", "mode": "append", "stages": [], "rows": [1, 10]},
+  "D2": {"name": "Direct overwrite of an existing table", "fixture": "existing", "method": "direct", "mode": "overwrite", "stages": ["MERGE"], "rows": [10]},
+  "D3": {"name": "Direct partition overwrite", "fixture": "partitioned", "method": "direct", "mode": "overwrite", "partition_mode": "dynamic", "stages": ["SCRIPT"], "rows": [2, 10]},
+  "D4": {"name": "Direct at-least-once append", "fixture": "existing", "method": "direct", "mode": "append", "options": {"writeAtLeastOnce": "true"}, "stages": ["SELECT"], "rows": [1, 10]},
+  "D5": {"name": "Direct overwrite of a new table", "fixture": "missing", "method": "direct", "mode": "overwrite", "stages": [], "rows": [10]},
+  "I1": {"name": "Indirect append", "fixture": "existing", "method": "indirect", "mode": "append", "stages": ["LOAD"], "rows": [1, 10]},
+  "I2": {"name": "Indirect overwrite", "fixture": "existing", "method": "indirect", "mode": "overwrite", "stages": ["LOAD"], "rows": [10]},
+  "I3": {"name": "Indirect partition overwrite", "fixture": "partitioned", "method": "indirect", "mode": "overwrite", "partition_mode": "dynamic", "stages": ["LOAD", "SCRIPT"], "rows": [2, 10]}
 }

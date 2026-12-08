@@ -21,6 +21,17 @@ def job(stage: str, parent: str | None = None) -> Job:
     }
 
 
+class StorageOnlyTest(unittest.TestCase):
+    def test_labeled_child_without_parent(self) -> None:
+        run: Run = {"table": "p.d.t", "reservations": {}}
+        for jobs, expected in [([], "PASS"), ([job("SELECT", "SCRIPT")], "FAIL")]:
+            with self.subTest(jobs=jobs):
+                result = evaluate(
+                    SCENARIOS["D1"], run, jobs, "SUCCEEDED", [1], [1, 10], 0
+                )
+                self.assertEqual(result["verdict"], expected)
+
+
 class PartitionOverwriteTest(unittest.TestCase):
     def setUp(self) -> None:
         self.run_info: Run = {

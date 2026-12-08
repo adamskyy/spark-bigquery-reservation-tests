@@ -6,7 +6,7 @@ These Dataproc integration tests reproduce [connector issue #1576](https://githu
 
 ## Run a comparison
 
-In **Actions → Spark BigQuery reservation tests → Run workflow**, select a scenario or `all`. Each scenario starts one billable Dataproc batch. Use the same infrastructure for each comparison. The workflow verifies the DR configuration before starting the batches.
+In **Actions → Spark BigQuery reservation tests → Run workflow**, select a scenario or `all`. After one DR preflight, each selected scenario appears as a named job with its own verdict and evidence artifact. The jobs run one at a time and continue after a failed case. Each scenario starts one billable Dataproc batch. Use the same infrastructure for each comparison.
 
 | Connector | Reservation mode | What it tests |
 | --- | --- | --- |
@@ -15,7 +15,7 @@ In **Actions → Spark BigQuery reservation tests → Run workflow**, select a s
 | Same SHA | `auto` | Set the options needed by each path. Storage-only controls receive both options. |
 | Same SHA, scenario I3 | `query`, then `load` in separate runs | Reject the unreserved stage and preserve existing rows |
 
-A custom run calls the [build workflow](.github/workflows/build-connector.yaml) once and uses that Spark 4.2 JAR throughout. The driver checks the loaded version before writing. Run `all` for each of the first three rows and I3 twice for the last row to cover the full comparison (26 batches). Each run can also target a single case.
+A custom run builds the Spark 4.2 JAR once and uses it for every selected scenario. The driver checks the loaded version before writing. Run `all` for each of the first three rows and I3 twice for the last row to cover the full comparison (26 batches). Each run can also target a single case.
 
 ## Expected behavior
 
@@ -41,13 +41,12 @@ Download the evidence artifact for the batch state, loaded version (driver trans
 With the Terraform backend initialized and an authenticated test identity, run from the repository root:
 
 ```bash
-export RESERVATION_TEST_EVIDENCE_DIR="$(mktemp -d)"
-export RESERVATION_MODE=unset
+bash terraform/scripts/verify.sh
 bash spark/run.sh D2
-# An expected BigQuery rejection makes the submission command exit nonzero.
-python3 spark/suite.py evaluate D2 "$RESERVATION_TEST_EVIDENCE_DIR"
 ```
 
-Set `CONNECTOR_VERSION` for another published Spark 4.2 release. For a custom build set `CONNECTOR_JAR_URI` and its matching `CONNECTOR_VERSION`. Use a fresh evidence directory for every case. To collect job metadata again, use `bash spark/run.sh collect BATCH_ID`.
+The runner defaults to `RESERVATION_MODE=unset` and exits zero when the scenario passes, including a verified reservation rejection. It prints the directory containing the evidence. To choose the location, set `RESERVATION_TEST_EVIDENCE_DIR` to a fresh directory for each case. To replay a saved verdict, run `python3 spark/suite.py evaluate D2 EVIDENCE_DIR`. To collect job metadata again, use `bash spark/run.sh collect BATCH_ID`.
+
+Set `CONNECTOR_VERSION` for another published Spark 4.2 release. For a custom build set `CONNECTOR_JAR_URI` and its matching `CONNECTOR_VERSION`.
 
 Run the offline assertion tests with `python3 -m unittest discover -s spark`. Scenario definitions live in [spark/scenarios.json](spark/scenarios.json).
