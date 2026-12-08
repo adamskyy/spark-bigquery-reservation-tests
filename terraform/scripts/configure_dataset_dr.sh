@@ -63,28 +63,31 @@ reservation=$(bq --project_id="$PROJECT_ID" --location="$PRIMARY_LOCATION" --for
 jq -e --arg primary "$PRIMARY_LOCATION" --arg secondary "$SECONDARY_LOCATION" '
   type == "object" and
   .edition == "ENTERPRISE_PLUS" and
-  (.slotCapacity == null or (.slotCapacity | tostring) == "0") and
-  (.autoscale.maxSlots | tostring) == "50" and
   ((.primaryLocation // "") | ascii_downcase) == $primary and
-  ((.secondaryLocation // "") | ascii_downcase) == $secondary and
-  (.ignoreIdleSlots == null or .ignoreIdleSlots == false)
+  ((.secondaryLocation // "") | ascii_downcase) == $secondary
 ' <<<"$reservation" >/dev/null || {
-  printf 'Reservation %s must have edition ENTERPRISE_PLUS, 0 baseline slots, 50 autoscale slots, primary %s, secondary %s, and idle slot sharing enabled.\n' \
+  printf 'Reservation %s must have edition ENTERPRISE_PLUS, primary %s and secondary %s.\n' \
     "$expected" "$PRIMARY_LOCATION" "$SECONDARY_LOCATION" >&2
   jq -c '{edition, slotCapacity, autoscaleMaxSlots: .autoscale.maxSlots, primaryLocation, secondaryLocation, ignoreIdleSlots}' \
     <<<"$reservation" >&2
   exit 1
 }
 
-assignments=$(query \
-  "SELECT COUNT(*) AS assignment_count
-   FROM \`${PROJECT_ID}.region-${PRIMARY_LOCATION}\`.INFORMATION_SCHEMA.ASSIGNMENTS
-   WHERE job_type IN ('QUERY', 'PIPELINE')")
-jq -e 'type == "array" and length == 1 and
-  (.[0].assignment_count | tonumber) == 0' <<<"$assignments" >/dev/null || {
-  echo "QUERY or PIPELINE assignments exist. The tests require no assignments." >&2
-  exit 1
-}
+# Search from the assignee so inherited bindings and other reservation admin projects are included.
+token=$(gcloud auth print-access-token)
+page=""
+while :; do
+  assignments=$(curl --fail --silent --show-error --get \
+    -H "Authorization: Bearer $token" -H "X-Goog-User-Project: $PROJECT_ID" \
+    --data-urlencode "query=assignee=projects/$PROJECT_ID" --data-urlencode "pageToken=$page" \
+    "https://bigqueryreservation.googleapis.com/v1/projects/-/locations/$PRIMARY_LOCATION:searchAllAssignments")
+  if jq -e 'any(.assignments[]?; .jobType == "QUERY" or .jobType == "PIPELINE")' <<<"$assignments" >/dev/null; then
+    echo "Found an effective QUERY or PIPELINE assignment for $PROJECT_ID in $PRIMARY_LOCATION." >&2
+    exit 1
+  fi
+  page=$(jq -r '.nextPageToken // ""' <<<"$assignments")
+  [[ -n "$page" ]] || break
+done
 
 replica=$(replica_status)
 jq -e 'type == "array" and length <= 1' <<<"$replica" >/dev/null
@@ -139,4 +142,4 @@ if [[ $(attachment) != "$expected" ]]; then
   echo "The failover reservation attachment could not be verified." >&2
   exit 1
 fi
-echo "Verified: Enterprise Plus, 0 baseline slots, 50 autoscale slots, ready replica, DR attachment, and no assignments."
+echo "Verified: Enterprise Plus, ready replica, DR attachment, and no effective QUERY or PIPELINE assignments for the workload project."

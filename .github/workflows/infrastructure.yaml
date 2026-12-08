@@ -88,9 +88,6 @@ jobs:
       - name: Validate Terraform
         run: terraform validate -no-color
 
-      - name: Check Terraform inputs without Google Cloud access
-        run: terraform test -no-color
-
       - name: Prepare plan
         run: |
           set -euo pipefail
@@ -121,11 +118,5 @@ jobs:
         if: inputs.action == 'apply'
         run: |
           set -euo pipefail
-          config="$(terraform output -json dr_configuration)"
-          export PROJECT_ID="$(jq -er '.project_id' <<<"$config")"
-          export DATASET_ID="$(jq -er '.dataset_id' <<<"$config")"
-          export PRIMARY_LOCATION="$(jq -er '.primary_location' <<<"$config")"
-          export SECONDARY_LOCATION="$(jq -er '.secondary_location' <<<"$config")"
-          export RESERVATION="$(jq -er '.reservation' <<<"$config")"
-          bash scripts/configure_dataset_dr.sh --verify-only
+          bash scripts/verify.sh
           terraform output

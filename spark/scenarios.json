@@ -1,66 +1,10 @@
 {
-  "baseline": {
-    "connector_version": "0.46.0",
-    "reservation_configuration": "Failover dataset with no effective QUERY or PIPELINE assignments"
-  },
-  "scenarios": {
-    "D1": {
-      "description": "Direct append.",
-      "fixture": "existing",
-      "write": {"method": "direct", "mode": "append", "partition_overwrite_mode": "static", "write_at_least_once": false},
-      "expected_jobs": [],
-      "rows_after_success": [1, 10],
-      "baseline_outcome": "success"
-    },
-    "D2": {
-      "description": "Direct overwrite of an existing table.",
-      "fixture": "existing",
-      "write": {"method": "direct", "mode": "overwrite", "partition_overwrite_mode": "static", "write_at_least_once": false},
-      "expected_jobs": [{"type": "QUERY", "statement": "MERGE"}],
-      "rows_after_success": [10],
-      "baseline_outcome": "reservation_rejection"
-    },
-    "D3": {
-      "description": "Direct overwrite of touched partitions.",
-      "fixture": "partitioned",
-      "write": {"method": "direct", "mode": "overwrite", "partition_overwrite_mode": "dynamic", "write_at_least_once": false},
-      "expected_jobs": [{"type": "QUERY", "statement": "SCRIPT"}, {"type": "QUERY", "statement": "MERGE"}],
-      "rows_after_success": [2, 10]
-    },
-    "D4": {
-      "description": "Direct at-least-once append.",
-      "fixture": "existing",
-      "write": {"method": "direct", "mode": "append", "partition_overwrite_mode": "static", "write_at_least_once": true},
-      "expected_jobs": [{"type": "QUERY", "write_disposition": "WRITE_APPEND"}],
-      "rows_after_success": [1, 10]
-    },
-    "D5": {
-      "description": "Direct overwrite that creates the table.",
-      "fixture": "missing",
-      "write": {"method": "direct", "mode": "overwrite", "partition_overwrite_mode": "static", "write_at_least_once": false},
-      "expected_jobs": [],
-      "rows_after_success": [10]
-    },
-    "I1": {
-      "description": "Indirect append through Cloud Storage.",
-      "fixture": "existing",
-      "write": {"method": "indirect", "mode": "append", "partition_overwrite_mode": "static", "intermediate_format": "parquet"},
-      "expected_jobs": [{"type": "LOAD", "write_disposition": "WRITE_APPEND"}],
-      "rows_after_success": [1, 10]
-    },
-    "I2": {
-      "description": "Indirect overwrite of an entire table.",
-      "fixture": "existing",
-      "write": {"method": "indirect", "mode": "overwrite", "partition_overwrite_mode": "static", "intermediate_format": "parquet"},
-      "expected_jobs": [{"type": "LOAD", "write_disposition": "WRITE_TRUNCATE"}],
-      "rows_after_success": [10]
-    },
-    "I3": {
-      "description": "Indirect overwrite of touched partitions.",
-      "fixture": "partitioned",
-      "write": {"method": "indirect", "mode": "overwrite", "partition_overwrite_mode": "dynamic", "intermediate_format": "parquet"},
-      "expected_jobs": [{"type": "LOAD"}, {"type": "QUERY", "statement": "SCRIPT"}, {"type": "QUERY", "statement": "MERGE"}],
-      "rows_after_success": [2, 10]
-    }
-  }
+  "D1": {"fixture": "existing", "method": "direct", "mode": "append", "stages": [], "rows": [1, 10]},
+  "D2": {"fixture": "existing", "method": "direct", "mode": "overwrite", "stages": ["MERGE"], "rows": [10]},
+  "D3": {"fixture": "partitioned", "method": "direct", "mode": "overwrite", "partition_mode": "dynamic", "stages": ["SCRIPT"], "rows": [2, 10]},
+  "D4": {"fixture": "existing", "method": "direct", "mode": "append", "options": {"writeAtLeastOnce": "true"}, "stages": ["SELECT"], "rows": [1, 10]},
+  "D5": {"fixture": "missing", "method": "direct", "mode": "overwrite", "stages": [], "rows": [10]},
+  "I1": {"fixture": "existing", "method": "indirect", "mode": "append", "stages": ["LOAD"], "rows": [1, 10]},
+  "I2": {"fixture": "existing", "method": "indirect", "mode": "overwrite", "stages": ["LOAD"], "rows": [10]},
+  "I3": {"fixture": "partitioned", "method": "indirect", "mode": "overwrite", "partition_mode": "dynamic", "stages": ["LOAD", "SCRIPT"], "rows": [2, 10]}
 }

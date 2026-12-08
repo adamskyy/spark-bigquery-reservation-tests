@@ -3,17 +3,14 @@ set -euo pipefail
 
 scenario=${1:-}
 spark_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-expected_jobs=0
 case "$scenario" in
   collect) batch=${2:?Pass the batch ID printed by the run.} ;;
   *)
-    scenario_config=$(jq -ce --arg scenario "$scenario" '.scenarios[$scenario]' "$spark_dir/scenarios.json") || {
+    scenario_config=$(jq -ce --arg scenario "$scenario" '.[$scenario]' "$spark_dir/scenarios.json") || {
       echo "Pass a scenario from spark/scenarios.json or use collect BATCH_ID." >&2
       exit 2
     }
     fixture=$(jq -er '.fixture' <<<"$scenario_config")
-    write_config=$(jq -ce '.write' <<<"$scenario_config")
-    expected_jobs=$(jq -er '.expected_jobs | length' <<<"$scenario_config")
     suffix=$(python3 -c 'from uuid import uuid4; print(uuid4().hex[:12])')
     batch="bqr-$(printf '%s' "$scenario" | tr '[:upper:]' '[:lower:]')-$suffix"
     ;;
@@ -27,7 +24,7 @@ else
   trap 'rm -rf -- "$evidence_dir"' EXIT
 fi
 
-connector_version=${CONNECTOR_VERSION:-$(jq -er '.baseline.connector_version' "$spark_dir/scenarios.json")}
+connector_version=${CONNECTOR_VERSION:-0.46.0}
 connector_jar=${CONNECTOR_JAR_URI:-gs://spark-lib/bigquery/spark-4.2-bigquery-$connector_version.jar}
 config=$(terraform -chdir="$spark_dir/../terraform" output -json)
 project=$(jq -er '.dr_configuration.value.project_id' <<<"$config")
@@ -91,10 +88,7 @@ collect_jobs() {
 }
 
 collect() {
-  local status=0 attempt jobs job_status minimum_jobs=1
-  if [[ -n "${CONNECTOR_JAR_URI:-}" && "${batch_status:-1}" == 0 ]]; then
-    minimum_jobs=$expected_jobs
-  fi
+  local status=0 attempt jobs job_status
   echo "Batch $batch"
   gcloud dataproc batches describe "$batch" --project="$project" --region="$region" \
     --format='json(state,stateMessage,runtimeConfig.version)' |
@@ -109,16 +103,10 @@ collect() {
     if (( job_status != 0 )); then
       status=1
     fi
-    if (( expected_jobs == 0 || attempt == 3 || job_status != 0 )) ||
-      jq -se --argjson minimum "$minimum_jobs" '
-        length >= $minimum and ($minimum <= 1 or any(.[]; .statement_type == "MERGE"))
-      ' <<<"$jobs" >/dev/null; then
-      if [[ -n "$jobs" ]]; then
-        printf '%s\n' "$jobs"
-      elif (( job_status == 0 )); then
-        echo "No connector jobs are visible."
-      fi
-      jq -s '.' <<<"$jobs" > "$evidence_dir/jobs.json" || status=1
+    jq -s '.' <<<"$jobs" > "$evidence_dir/jobs.json" || status=1
+    if (( attempt == 3 || status != 0 )) || [[ "$scenario" == collect ]] ||
+      { [[ -n "$jobs" ]] && python3 "$spark_dir/suite.py" ready "$scenario" "$evidence_dir"; }; then
+      cat "$evidence_dir/jobs.json"
       break
     fi
     sleep 5
@@ -137,36 +125,37 @@ if [[ "$scenario" == collect ]]; then
 fi
 
 reservation=$(jq -er '.dr_configuration.value.reservation' <<<"$config")
-job_reservation=""
-if [[ -n "${CONNECTOR_JAR_URI:-}" ]]; then
-  if [[ ! "${CONNECTOR_SHA:-}" =~ ^[0-9a-f]{40}$ || -z "${CONNECTOR_VERSION:-}" ]]; then
-    echo "Patched validation requires CONNECTOR_SHA and CONNECTOR_VERSION." >&2
-    exit 2
-  fi
-  case "$scenario" in
-    D2|I3) ;;
-    *) echo "Patched validation supports D2 and I3." >&2; exit 2 ;;
-  esac
-  job_reservation="projects/$project/locations/$region/reservations/$reservation"
-  write_config=$(jq -c --arg version "$connector_version" --arg reservation "$job_reservation" \
-    --arg scenario "$scenario" '
-    . + {expected_connector_version: $version, query_job_reservation: $reservation}
-    + (if $scenario == "I3" then {load_job_reservation: $reservation} else {} end)
-    ' <<<"$write_config")
-fi
 service_account=$(jq -er '.workload_service_account.value' <<<"$config")
 bucket=$(jq -er '.workload_bucket.value' <<<"$config")
 subnet=$(jq -er '.subnetwork.value' <<<"$config")
 tag=$(jq -er '.network_tag.value' <<<"$config")
 attachment=$(bq_json show --dataset "$project:$dataset" | jq -r '.failoverReservationId // ""')
+profile=${RESERVATION_MODE:-unset}
+if [[ "$profile" == auto ]]; then
+  profile=$(jq -r 'if .stages == ["LOAD"] then "load"
+    elif (.stages | index("LOAD") == null) and (.stages | length > 0) then "query"
+    else "both" end' <<<"$scenario_config")
+fi
+resource="projects/$project/locations/$region/reservations/$reservation"
+case "$profile" in
+  unset) reservations='{}' ;;
+  query) reservations=$(jq -n --arg r "$resource" '{queryJobReservation:$r}') ;;
+  load) reservations=$(jq -n --arg r "$resource" '{loadJobReservation:$r}') ;;
+  both) reservations=$(jq -n --arg r "$resource" '{queryJobReservation:$r,loadJobReservation:$r}') ;;
+  *) echo "Unknown reservation mode: $profile" >&2; exit 2 ;;
+esac
+write_config=$(jq -c --arg table "$table" --arg project "$project" --arg batch "$batch" \
+  --arg bucket "${bucket#gs://}" --arg version "$connector_version" --argjson reservations "$reservations" '
+  {mode, partition_mode: (.partition_mode // "static"), version: $version,
+   options: ({table:$table,parentProject:$project,writeMethod:.method,"bigQueryJobLabel.reservation_test":$batch}
+     + (.options // {}) + $reservations
+     + (if .method == "indirect" then {temporaryGcsBucket:$bucket, intermediateFormat:"parquet"} else {} end))}
+  ' <<<"$scenario_config")
 jq -n --arg scenario "$scenario" --arg batch "$batch" --arg table "$table" \
-  --arg project "$project" --arg region "$region" --arg version "$connector_version" \
-  --arg attachment "$attachment" --arg reservation "$job_reservation" \
-  --arg connector_sha "${CONNECTOR_SHA:-}" \
-  '{scenario: $scenario, batch_id: $batch, table: $table, project: $project,
-    region: $region, connector_version: $version, failover_reservation: $attachment}
-    + (if $reservation == "" then {} else {connector_sha: $connector_sha, job_reservation: $reservation} end)' \
-  > "$evidence_dir/run.json"
+  --arg version "$connector_version" --arg jar "$connector_jar" --arg sha "${CONNECTOR_SHA:-}" \
+  --arg attachment "$attachment" --argjson reservations "$reservations" \
+  '{scenario:$scenario,batch_id:$batch,table:$table,connector_version:$version,jar:$jar,
+    connector_sha:$sha,failover_reservation:$attachment,reservations:$reservations}' > "$evidence_dir/run.json"
 if [[ "$attachment" != "$project.$reservation" ]]; then
   echo "Expected $project.$reservation as the failover reservation on $project.$dataset." >&2
   exit 1
@@ -206,7 +195,7 @@ gcloud dataproc batches submit pyspark "$entry_point" --batch="$batch" \
   --user-workload-authentication-type=SERVICE_ACCOUNT \
   --properties=dataproc.artifacts.remove=spark-bigquery-connector \
   --jars="$connector_jar" \
-  -- "$scenario" "$table" "$batch" "${bucket#gs://}" --write-config "$write_config" || batch_status=$?
+  -- "$batch" "$write_config" || batch_status=$?
 
 collection_status=0
 collect || collection_status=$?

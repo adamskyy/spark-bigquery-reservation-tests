@@ -1,293 +1,252 @@
+"""Check Dataproc and BigQuery evidence against the scenario's write path."""
+
 import argparse
 import json
-import re
-import shutil
 from pathlib import Path
+from typing import Any, Literal, TypedDict
 
 
-MANIFEST = json.loads(Path(__file__).with_name("scenarios.json").read_text())
+class Scenario(TypedDict):
+    mode: str
+    fixture: str
+    stages: list[str]
+    rows: list[int]
 
 
-def write_json(path, value):
-    path.write_text(json.dumps(value, indent=2) + "\n")
+class Run(TypedDict):
+    table: str
+    reservations: dict[str, str]
 
 
-def selected_scenarios(selection):
-    scenarios = MANIFEST["scenarios"]
-    return list(scenarios) if selection == "all" else [selection]
+class JobStatus(TypedDict, total=False):
+    state: str
+    errorResult: dict[str, str]
 
 
-def row_ids(rows):
+class Job(TypedDict):
+    type: str
+    sql: str | None
+    statement_type: str | None
+    write_disposition: str | None
+    parent_job_id: str | None
+    job: dict[str, str]
+    destination: dict[str, str] | None
+    requested_reservation: str | None
+    actual_reservation: str | None
+    status: JobStatus
+
+
+class Result(TypedDict):
+    verdict: Literal["PASS", "FAIL", "ERROR"]
+    outcome: str
+
+
+SCENARIOS: dict[str, Scenario] = json.loads(
+    Path(__file__).with_name("scenarios.json").read_text()
+)
+FIXTURES: dict[str, list[int] | None] = {
+    "existing": [1],
+    "partitioned": [1, 2],
+    "missing": None,
+}
+
+
+def row_ids(rows: list[dict[str, Any]] | None) -> list[int] | None:
     return None if rows is None else sorted(int(row["id"]) for row in rows)
 
 
-def job_statement(job):
-    if job["statement_type"]:
-        return job["statement_type"]
-    sql = (job["sql"] or "").split(maxsplit=1)
-    return sql[0].upper() if sql else None
-
-
-def reservation_rejection(job):
-    error = (job["status"] or {}).get("errorResult") or {}
-    message = (error.get("message") or "").lower()
-    return ("enterprise_plus" in message or "enterprise plus" in message) and (
+def is_dr_rejection(job: Job) -> bool:
+    message = (
+        job["status"]
+        .get("errorResult", {})
+        .get("message", "")
+        .lower()
+        .replace("_", " ")
+    )
+    return "enterprise plus" in message and (
         "failover dataset" in message or "disaster recovery" in message
     )
 
 
-def reservation_matches(actual, requested):
-    if actual == requested:
-        return True
-    match = re.fullmatch(r"projects/([^/]+)/locations/([^/]+)/reservations/([^/]+)", requested)
-    if not match:
-        return False
-    project, location, name = match.groups()
-    return actual in (f"{project}:{location}.{name}", f"{project}:region-{location}.{name}")
-
-
-def evaluate_patched(result, scenario):
-    def fail(message):
-        return {**result, "verdict": "FAIL", "outcome": message}
-
-    if result["batch"]["state"] != "SUCCEEDED" or result["runner_exit"]:
-        return fail(f"Patched write did not succeed ({result['batch']['state']}). See log")
-    if row_ids(result["after"]) != result["rows_after_success"]:
-        return fail("Unexpected final table rows")
-
-    jobs = result["jobs"]
-    reservation = result["run"]["job_reservation"]
-    load_jobs = [job for job in jobs if job["type"] == "LOAD"]
-
-    def check_job(label, candidates, check_requested=True, check_actual=True):
-        if len(candidates) != 1:
-            return f"Expected one {label} job, found {len(candidates)}"
-        job = candidates[0]
-        if (job["status"] or {}).get("state") != "DONE" or job["status"].get("errorResult"):
-            return f"{label} job did not finish successfully"
-        if check_requested and job["requested_reservation"] != reservation:
-            return f"{label} requested {job['requested_reservation']!r}, expected {reservation}"
-        if check_actual and not reservation_matches(job["actual_reservation"], reservation):
-            return f"{label} used {job['actual_reservation']!r}, expected {reservation}"
-        return None
-
-    queries = [job for job in jobs if job["type"] == "QUERY"]
-    merges = [job for job in queries if job_statement(job) == "MERGE"]
-    if scenario == "D2":
-        if load_jobs:
-            return fail("D2 unexpectedly submitted a LOAD job")
-        error = check_job("MERGE", [job for job in merges if not job["parent_job_id"]])
-    elif scenario == "I3":
-        error = check_job(
-            "temporary-table LOAD",
-            [job for job in load_jobs if job["write_disposition"] == "WRITE_TRUNCATE"],
+def stage_name(job: Job) -> str:
+    if job["type"] == "QUERY":
+        token = (job["sql"] or "").split(maxsplit=1)
+        fallback = token[0].upper() if token else "QUERY"
+        return job["statement_type"] or (
+            "SCRIPT" if fallback == "DECLARE" else fallback
         )
-        if error:
-            return fail(error)
-        scripts = [
-            job for job in queries if job_statement(job) == "SCRIPT" and not job["parent_job_id"]
-        ]
-        error = check_job("SCRIPT", scripts, check_actual=False)
-        if error:
-            return fail(error)
-        parent_id = scripts[0]["job"]["jobId"]
-        error = check_job(
-            "MERGE child",
-            [job for job in merges if job["parent_job_id"] == parent_id],
-            check_requested=False,
-        )
-    else:
-        return fail("Patched validation supports D2 and I3")
-
-    if error:
-        return fail(error)
-    return {
-        **result,
-        "actual_outcome": "success",
-        "verdict": "PASS",
-        "outcome": "Write succeeded with the expected reservation routing",
-    }
+    return job["type"]
 
 
-def evaluate(evidence, scenario, runner_exit):
-    config = MANIFEST["scenarios"][scenario]
-    result = {
-        "scenario": scenario,
-        "description": config["description"],
-        "expected_jobs": config["expected_jobs"],
-        "rows_after_success": config["rows_after_success"],
-        "runner_exit": runner_exit,
-    }
-    files = ("run", "batch", "before", "after", "jobs", "execution")
-    missing = []
-    for name in files:
-        try:
-            result[name] = json.loads((evidence / f"{name}.json").read_text())
-        except (OSError, ValueError):
-            missing.append(f"{name}.json")
+def destination(job: Job) -> str:
+    table = job["destination"] or {}
+    return ".".join(table.get(key, "") for key in ("projectId", "datasetId", "tableId"))
 
-    if missing:
-        return {**result, "verdict": "ERROR", "outcome": f"Missing or invalid evidence: {', '.join(missing)}"}
 
-    if result["execution"]["collection_exit"]:
-        return {**result, "verdict": "ERROR", "outcome": "Evidence collection failed"}
+def check_routed_job(
+    job: Job,
+    stage: str,
+    children: list[Job],
+    requested: str,
+    target: str,
+    *,
+    temporary_load: bool,
+) -> None:
+    if job["status"].get("state") != "DONE" or job["status"].get("errorResult"):
+        raise ValueError(f"{stage} did not complete successfully")
+    if stage == "SCRIPT":
+        merges = [child for child in children if stage_name(child) == "MERGE"]
+        if len(merges) != 1:
+            raise ValueError("Expected one MERGE child of the overwrite script")
+        job = merges[0]
+        if job["status"].get("state") != "DONE" or job["status"].get("errorResult"):
+            raise ValueError("MERGE child did not complete successfully")
 
-    fixture_rows = {"existing": [1], "partitioned": [1, 2], "missing": None}
-    if row_ids(result["before"]) != fixture_rows[config["fixture"]]:
-        return {**result, "verdict": "ERROR", "outcome": "Unexpected starting table rows"}
-
-    if result["run"].get("job_reservation"):
-        return evaluate_patched(result, scenario)
-
-    baseline = MANIFEST["baseline"]
-    on_baseline = result["run"]["connector_version"] == baseline["connector_version"]
-    expected = config.get("baseline_outcome") if on_baseline else None
-    result["expected_outcome"] = expected
-    result["reservation_configuration"] = baseline["reservation_configuration"]
-    jobs = result["jobs"]
-    state = result["batch"]["state"]
-    if on_baseline and config["expected_jobs"] and not jobs:
-        return {**result, "verdict": "ERROR", "outcome": "Expected BigQuery job evidence missing. See log"}
-
-    rejection = next((job for job in jobs if reservation_rejection(job)), None)
-    if state == "SUCCEEDED" and runner_exit == 0:
-        actual = "success"
-        outcome = "Write succeeded"
-    elif state == "FAILED" and rejection is not None:
-        actual = "reservation_rejection"
-        outcome = f"{rejection['type']} rejected by Enterprise Plus requirement"
-        expects_query = any(job["type"] == "QUERY" for job in config["expected_jobs"])
-        observed_query = any(job["type"] == "QUERY" for job in jobs)
-        if rejection["type"] == "LOAD" and expects_query and not observed_query:
-            outcome += ". MERGE untested"
-    else:
-        return {**result, "verdict": "ERROR", "outcome": f"Unexpected batch outcome ({state}). See log"}
-
-    result["actual_outcome"] = actual
-    if expected is None:
-        return {**result, "verdict": "OBSERVED", "outcome": outcome}
-    if actual != expected:
-        return {**result, "verdict": "FAIL", "outcome": f"{outcome}. Expected {expected.replace('_', ' ')}"}
-
-    expected_jobs = config["expected_jobs"]
-    if len(jobs) != len(expected_jobs) or any(
-        job["type"] != wanted["type"]
-        or ("statement" in wanted and job_statement(job) != wanted["statement"])
-        or ("write_disposition" in wanted and job["write_disposition"] != wanted["write_disposition"])
-        for job, wanted in zip(jobs, expected_jobs)
+    _, project, _, region, _, name = requested.split("/")
+    if job["actual_reservation"] not in (
+        requested,
+        f"{project}:{region}.{name}",
+        f"{project}:region-{region}.{name}",
     ):
-        return {**result, "verdict": "FAIL", "outcome": f"{outcome}. Unexpected BigQuery job path"}
-
-    if rejection is not None and rejection["requested_reservation"] is not None:
-        return {**result, "verdict": "FAIL", "outcome": f"{outcome}. Job explicitly requested a reservation"}
-
-    expected_rows = config["rows_after_success"] if actual == "success" else row_ids(result["before"])
-    if row_ids(result["after"]) != expected_rows:
-        return {**result, "verdict": "FAIL", "outcome": f"{outcome}. Unexpected final table rows"}
-
-    return {**result, "verdict": "PASS", "outcome": outcome}
-
-
-def markdown_cell(value):
-    return str(value).replace("|", r"\|").replace("\n", " ")
-
-
-def summarize(results_dir, output, selection, matrix_status):
-    output.mkdir(parents=True, exist_ok=True)
-    logs = output / "logs"
-    logs.mkdir(exist_ok=True)
-    results = []
-    for scenario in selected_scenarios(selection):
-        attempts = {}
-        for folder in results_dir.glob(f"reservation-test-{scenario}-attempt-*"):
-            match = re.fullmatch(r".+-attempt-(\d+)", folder.name)
-            if match:
-                attempts[int(match[1])] = folder
-        if not attempts:
-            results.append({
-                "scenario": scenario,
-                "description": MANIFEST["scenarios"][scenario]["description"],
-                "verdict": "ERROR",
-                "outcome": "Scenario artifact missing. See workflow job",
-            })
-            continue
-
-        attempt = max(attempts)
-        folder = attempts[attempt]
-        try:
-            result = json.loads((folder / "result.json").read_text())
-        except (OSError, ValueError):
-            result = {
-                "scenario": scenario,
-                "description": MANIFEST["scenarios"][scenario]["description"],
-                "verdict": "ERROR",
-                "outcome": "Scenario result missing or invalid. See workflow job",
-            }
-        result["attempt"] = attempt
-        transcript = folder / "transcript.log"
-        if transcript.is_file():
-            path = logs / f"{scenario}.log"
-            shutil.copyfile(transcript, path)
-            result["transcript"] = str(path.relative_to(output))
-        results.append(result)
-
-    write_json(output / "results.json", {"matrix_status": matrix_status, "scenarios": results})
-    lines = [
-        "## Spark BigQuery reservation tests",
-        "",
-        "| Scenario | Description | Connector | Batch | BigQuery path | Result | Final row IDs | Verdict |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
-    ]
-    for result in results:
-        run = result.get("run", {})
-        jobs = result.get("jobs", [])
-        stages = (
-            " ".join(filter(None, (job["type"], job_statement(job), job["write_disposition"])))
-            for job in jobs
+        raise ValueError(
+            f"{stage} used {job['actual_reservation']!r}, expected {requested}"
         )
-        path = ", ".join(dict.fromkeys(stages))
-        if not path and result.get("actual_outcome") == "success":
-            path = "No labeled BigQuery jobs" if result["expected_jobs"] else "Storage Write API only"
-        rows = row_ids(result.get("after"))
-        row_text = ", ".join(map(str, rows)) if rows is not None else "—"
-        values = (
-            result["scenario"], result["description"], run.get("connector_version", "—"),
-            result.get("batch", {}).get("state", "—"), path or "—", result["outcome"],
-            row_text, result["verdict"],
+    if temporary_load:
+        if not job["destination"] or destination(job) == target:
+            raise ValueError("Expected a load into a temporary table")
+    elif destination(job) != target:
+        raise ValueError(f"{stage} wrote to {destination(job)}, expected {target}")
+
+
+def check_path(scenario: Scenario, run: Run, jobs: list[Job]) -> bool:
+    """Return whether the batch should succeed. Raise ValueError for inconsistent job evidence."""
+    roots = [job for job in jobs if not job["parent_job_id"]]
+    options = run["reservations"]
+    for index, stage in enumerate(scenario["stages"]):
+        if index >= len(roots) or stage_name(roots[index]) != stage:
+            raise ValueError(f"Expected {stage} at stage {index + 1}")
+        job = roots[index]
+        requested = options.get(
+            "loadJobReservation" if stage == "LOAD" else "queryJobReservation"
         )
-        lines.append("| " + " | ".join(map(markdown_cell, values)) + " |")
-    if matrix_status != "success":
-        lines.extend(["", f"Scenario jobs reported **{matrix_status}**. See the workflow jobs for details."])
-    (output / "summary.md").write_text("\n".join(lines) + "\n")
-    return matrix_status != "success" or any(result["verdict"] in {"FAIL", "ERROR"} for result in results)
+        if job["requested_reservation"] != requested:
+            raise ValueError(
+                f"{stage} requested {job['requested_reservation']!r}, expected {requested!r}"
+            )
+        children = [
+            child for child in jobs if child["parent_job_id"] == job["job"]["jobId"]
+        ]
+        if stage in ("LOAD", "SELECT"):
+            disposition = (
+                "WRITE_APPEND" if scenario["mode"] == "append" else "WRITE_TRUNCATE"
+            )
+            if job["write_disposition"] != disposition:
+                raise ValueError(f"{stage} expected {disposition}")
+        if not requested:
+            if (
+                job["status"].get("state") != "DONE"
+                or not job["status"].get("errorResult")
+                or not any(is_dr_rejection(j) for j in [job, *children])
+            ):
+                raise ValueError(
+                    f"Expected the Managed DR reservation rejection at {stage}"
+                )
+            if len(roots) != index + 1:
+                raise ValueError(f"Unexpected job after rejected {stage}")
+            return False
+
+        check_routed_job(
+            job,
+            stage,
+            children,
+            requested,
+            run["table"],
+            temporary_load=(stage == "LOAD" and "SCRIPT" in scenario["stages"]),
+        )
+
+    if len(roots) != len(scenario["stages"]):
+        raise ValueError("Unexpected additional BigQuery job")
+    return True
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    subcommands = parser.add_subparsers(dest="command", required=True)
-    choices = list(MANIFEST["scenarios"])
-    plan = subcommands.add_parser("plan")
-    plan.add_argument("selection", choices=["all", *choices])
-    assess = subcommands.add_parser("evaluate")
-    assess.add_argument("scenario", choices=choices)
-    assess.add_argument("evidence", type=Path)
-    assess.add_argument("runner_exit", type=int)
-    report = subcommands.add_parser("summarize")
-    report.add_argument("selection", choices=["all", *choices])
-    report.add_argument("results_dir", type=Path)
-    report.add_argument("output", type=Path)
-    report.add_argument("matrix_status")
+def evaluate(
+    scenario: Scenario,
+    run: Run,
+    jobs: list[Job],
+    state: str,
+    before: list[int] | None,
+    after: list[int] | None,
+    submission_exit: int,
+) -> Result:
+    if before != FIXTURES[scenario["fixture"]]:
+        return {"verdict": "ERROR", "outcome": f"Unexpected starting rows {before}"}
+    try:
+        success = check_path(scenario, run, jobs)
+    except ValueError as exc:
+        return {"verdict": "FAIL", "outcome": str(exc)}
+    expected_state = "SUCCEEDED" if success else "FAILED"
+    if state != expected_state or (submission_exit == 0) != success:
+        return {
+            "verdict": "FAIL",
+            "outcome": f"Expected {expected_state}, got {state} (exit {submission_exit})",
+        }
+    expected_rows = scenario["rows"] if success else before
+    if after != expected_rows:
+        return {
+            "verdict": "FAIL",
+            "outcome": f"Expected rows {expected_rows}, got {after}",
+        }
+    return {
+        "verdict": "PASS",
+        "outcome": "Write succeeded" if success else "Expected reservation rejection",
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["ready", "evaluate"])
+    parser.add_argument("scenario", choices=SCENARIOS)
+    parser.add_argument("directory", type=Path)
     args = parser.parse_args()
+    directory: Path = args.directory
 
-    if args.command == "plan":
-        print(json.dumps({"scenario": selected_scenarios(args.selection)}, separators=(",", ":")))
-        return 0
-    if args.command == "evaluate":
-        result = evaluate(args.evidence, args.scenario, args.runner_exit)
-        write_json(args.evidence / "result.json", result)
-        print(f"{result['scenario']} {result['verdict']}: {result['outcome']}")
-        return result["verdict"] in {"FAIL", "ERROR"}
-    return summarize(args.results_dir, args.output, args.selection, args.matrix_status)
+    def read(name: str) -> Any:
+        return json.loads((directory / f"{name}.json").read_text())
+
+    scenario = SCENARIOS[args.scenario]
+    details: dict[str, Any] = {}
+    try:
+        run, jobs = read("run"), read("jobs")
+        if args.command == "ready":
+            check_path(scenario, run, jobs)
+            return 0
+        execution = read("execution")
+        if execution["collection_exit"]:
+            raise ValueError("Evidence collection failed")
+        state, after = read("batch")["state"], row_ids(read("after"))
+        details = {
+            "batch": state,
+            "stages": [stage_name(j) for j in jobs],
+            "rows": after,
+        }
+        result = evaluate(
+            scenario,
+            run,
+            jobs,
+            state,
+            row_ids(read("before")),
+            after,
+            execution["submission_exit"],
+        )
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        if args.command == "ready":
+            return 1
+        result = {"verdict": "ERROR", "outcome": str(exc)}
+    (directory / "result.json").write_text(
+        json.dumps({**details, **result}, indent=2) + "\n"
+    )
+    print(f"{args.scenario} {result['verdict']}: {result['outcome']}")
+    return int(result["verdict"] != "PASS")
 
 
 if __name__ == "__main__":
